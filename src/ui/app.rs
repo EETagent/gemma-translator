@@ -12,12 +12,14 @@ use cacao::notification_center::Dispatcher;
 use cacao::objc::msg_send;
 use cacao::url::Url;
 use cacao::view::View;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::translate::{create_state, LlamaState};
 use crate::ui::mycacao::alert::Alert;
+use crate::ui::mycacao::dock_progress::DockProgress;
 use crate::ui::views::epub_view::EpubView;
 use crate::ui::views::srt_view::SrtView;
 
@@ -39,6 +41,7 @@ pub enum AppMessage {
         completed: usize,
         total: usize,
     },
+    TranslationStarted(TranslationKind),
     TranslationComplete {
         kind: TranslationKind,
         result: Result<PathBuf, String>,
@@ -55,6 +58,8 @@ pub struct TranslatorApp {
     epub_view: EpubView,
     srt_view: SrtView,
     model_state: Arc<Mutex<Option<Arc<Mutex<LlamaState>>>>>,
+    dock_progress: RefCell<Option<DockProgress>>,
+    active_progress: Cell<[Option<f64>; 2]>,
 }
 
 struct AppWindowDelegate {
@@ -74,7 +79,7 @@ impl WindowDelegate for AppWindowDelegate {
 
         let alert = Alert::new(
             "Translation in progress",
-            "Closing the window will cancel the current translation and lose progress.",
+            "Closing the window will cancel translation. Completed EPUB blocks are saved for resume; unfinished SRT progress is not saved.",
         );
         let result = alert.show_with_cancel("Close", "Cancel");
         if result.confirmed {
@@ -109,6 +114,8 @@ impl TranslatorApp {
             epub_view,
             srt_view,
             model_state: Arc::new(Mutex::new(None)),
+            dock_progress: RefCell::new(None),
+            active_progress: Cell::new([None, None]),
         };
 
         app.tab_view.set_delegate(&app);
@@ -129,6 +136,33 @@ impl TranslatorApp {
 
         self.tab_view.select_tab_view_item_with_identifier("epub");
     }
+
+    fn set_dock_progress(&self, kind: TranslationKind, progress: Option<f64>) {
+        let mut active_progress = self.active_progress.get();
+        let index = match kind {
+            TranslationKind::Epub => 0,
+            TranslationKind::Srt => 1,
+        };
+        active_progress[index] = progress;
+        self.active_progress.set(active_progress);
+
+        let dock_progress = self.dock_progress.borrow();
+        let Some(dock_progress) = dock_progress.as_ref() else {
+            return;
+        };
+
+        let (sum, count) = active_progress
+            .into_iter()
+            .flatten()
+            .fold((0.0, 0), |(sum, count), progress| {
+                (sum + progress, count + 1)
+            });
+        if count == 0 {
+            dock_progress.hide();
+        } else {
+            dock_progress.set_progress(sum / count as f64);
+        }
+    }
 }
 
 impl TabViewDelegate for TranslatorApp {
@@ -145,6 +179,7 @@ impl AppDelegate for TranslatorApp {
     fn did_finish_launching(&self) {
         App::set_menu(app_menus());
         App::activate();
+        *self.dock_progress.borrow_mut() = Some(DockProgress::new());
 
         self.epub_view.set_loading_model();
         self.srt_view.set_loading_model();
@@ -190,6 +225,10 @@ impl AppDelegate for TranslatorApp {
     }
 
     fn will_terminate(&self) {
+        if let Some(dock_progress) = self.dock_progress.borrow().as_ref() {
+            dock_progress.hide();
+        }
+
         if self.epub_view.is_translating_flag().load(Ordering::SeqCst)
             || self.srt_view.is_translating_flag().load(Ordering::SeqCst)
         {
@@ -237,18 +276,33 @@ impl Dispatcher for TranslatorApp {
                 kind,
                 completed,
                 total,
-            } => match kind {
-                TranslationKind::Epub => self.epub_view.handle_progress(completed, total),
-                TranslationKind::Srt => self.srt_view.handle_progress(completed, total),
-            },
-            AppMessage::TranslationComplete { kind, result } => match kind {
-                TranslationKind::Epub => self.epub_view.handle_completion(result),
-                TranslationKind::Srt => self.srt_view.handle_completion(result),
-            },
-            AppMessage::CancelTranslation(kind) => match kind {
-                TranslationKind::Epub => self.epub_view.handle_cancel(),
-                TranslationKind::Srt => self.srt_view.handle_cancel(),
-            },
+            } => {
+                let progress = if total > 0 {
+                    completed as f64 / total as f64
+                } else {
+                    0.0
+                };
+                self.set_dock_progress(kind, Some(progress));
+                match kind {
+                    TranslationKind::Epub => self.epub_view.handle_progress(completed, total),
+                    TranslationKind::Srt => self.srt_view.handle_progress(completed, total),
+                }
+            }
+            AppMessage::TranslationStarted(kind) => self.set_dock_progress(kind, Some(0.0)),
+            AppMessage::TranslationComplete { kind, result } => {
+                match kind {
+                    TranslationKind::Epub => self.epub_view.handle_completion(result),
+                    TranslationKind::Srt => self.srt_view.handle_completion(result),
+                }
+                self.set_dock_progress(kind, None);
+            }
+            AppMessage::CancelTranslation(kind) => {
+                match kind {
+                    TranslationKind::Epub => self.epub_view.handle_cancel(),
+                    TranslationKind::Srt => self.srt_view.handle_cancel(),
+                }
+                self.set_dock_progress(kind, None);
+            }
             AppMessage::ModelLoaded => {
                 if let Some(state) = self.model_state.lock().unwrap().clone() {
                     self.epub_view.set_model_state(state.clone());

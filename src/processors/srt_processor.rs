@@ -1,4 +1,4 @@
-use crate::translate::{translate_texts_with_srt_prompt_with_cancel, LlamaState};
+use crate::translate::{translate_texts_with_srt_prompt_with_cancel, LlamaState, TranslateError};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,13 +75,17 @@ where
             .map(|(offset, ctx)| build_cue_payload(ctx, &contexts, start + offset))
             .collect();
 
-        let translated_batch = translate_texts_with_srt_prompt_with_cancel(
+        let translated_batch = match translate_texts_with_srt_prompt_with_cancel(
             state,
             &prompt_texts,
             source_locale,
             target_locale,
             cancel_flag.as_ref(),
-        )?;
+        ) {
+            Ok(translated) => translated,
+            Err(TranslateError::Cancelled) => return Err(SrtProcessError::Cancelled),
+            Err(err) => return Err(err.into()),
+        };
 
         if is_cancelled(cancel_flag.as_ref()) {
             return Err(SrtProcessError::Cancelled);

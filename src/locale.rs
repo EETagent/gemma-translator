@@ -5,6 +5,7 @@ pub const SOURCE_LANGUAGES: &[(&str, &str)] = &[
     ("UK English", "en-GB"),
     ("German", "de"),
     ("Slovak", "sk"),
+    ("Polish", "pl"),
     ("Spanish", "es"),
     ("Russian", "ru"),
     ("Danish", "da"),

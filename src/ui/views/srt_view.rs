@@ -445,6 +445,9 @@ impl SrtView {
 
         let is_translating = self.ui.borrow().is_translating.clone();
         let is_translating_for_progress = is_translating.clone();
+        App::<TranslatorApp, AppMessage>::dispatch_main(AppMessage::TranslationStarted(
+            TranslationKind::Srt,
+        ));
         std::thread::spawn(move || {
             let cancel_flag = is_translating.clone();
             let result = translate_srt_with_cancel(

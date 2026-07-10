@@ -26,7 +26,7 @@ use std::time::Instant;
 
 use crate::locale::{SOURCE_LANGUAGES, TARGET_LANGUAGES};
 use crate::processors::epub_processor::{
-    extract_text_segments, translate_epub_with_cancel, ProcessError,
+    extract_text_segments, translate_epub_with_extraction_and_cancel, ProcessError,
 };
 use crate::translate::LlamaState;
 use crate::ui::app::{AppMessage, TranslationKind, TranslatorApp};
@@ -462,7 +462,8 @@ impl EpubView {
         ui.is_translating.store(false, Ordering::SeqCst);
         ui.btn_cancel.set_hidden(true);
         ui.progress_bar.set_hidden(true);
-        ui.status_label.set_text("Translation cancelled.");
+        ui.status_label
+            .set_text("Translation cancelled. Completed blocks were saved for resume.");
         ui.pending_paths.clear();
         ui.translation_started_at = None;
     }
@@ -571,6 +572,10 @@ impl EpubView {
         let path = path.clone();
         let is_translating = self.ui.borrow().is_translating.clone();
 
+        App::<TranslatorApp, AppMessage>::dispatch_main(AppMessage::TranslationStarted(
+            TranslationKind::Epub,
+        ));
+
         std::thread::spawn(move || {
             let completed = Arc::new(AtomicUsize::new(0));
             let total = Arc::new(AtomicUsize::new(segment_count));
@@ -579,9 +584,10 @@ impl EpubView {
             let is_translating_clone = is_translating.clone();
             let cancel_flag = is_translating.clone();
 
-            let result = translate_epub_with_cancel(
+            let result = translate_epub_with_extraction_and_cancel(
                 &model_state,
                 &path,
+                segments,
                 &source_locale,
                 &target_locale,
                 move |done, t| {
