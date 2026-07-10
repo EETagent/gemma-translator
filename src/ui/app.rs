@@ -5,11 +5,16 @@ use cacao::appkit::tabview::TabView;
 use cacao::appkit::window::Window;
 use cacao::appkit::window::{WindowConfig, WindowDelegate};
 use cacao::appkit::{App, AppDelegate};
+use cacao::color::Color;
+use cacao::control::Control;
+use cacao::defaults::{UserDefaults, Value};
 use cacao::events::EventModifierFlag;
 use cacao::foundation::id;
 use cacao::layout::{Layout, LayoutConstraint};
 use cacao::notification_center::Dispatcher;
-use cacao::objc::msg_send;
+use cacao::objc::{class, msg_send};
+use cacao::select::Select;
+use cacao::text::{Font, Label};
 use cacao::url::Url;
 use cacao::view::View;
 use std::cell::{Cell, RefCell};
@@ -17,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::translate::{create_state, LlamaState};
+use crate::translate::{create_state, LlamaState, MemoryPreset};
 use crate::ui::mycacao::alert::Alert;
 use crate::ui::mycacao::dock_progress::DockProgress;
 use crate::ui::views::epub_view::EpubView;
@@ -49,6 +54,7 @@ pub enum AppMessage {
     CancelTranslation(TranslationKind),
     ModelLoaded,
     ModelLoadFailed(String),
+    MemoryPresetChanged(MemoryPreset),
 }
 
 pub struct TranslatorApp {
@@ -57,6 +63,10 @@ pub struct TranslatorApp {
     tab_view: TabView,
     epub_view: EpubView,
     srt_view: SrtView,
+    memory_label: Label,
+    memory_select: Select,
+    memory_detail: Label,
+    memory_preset: Cell<MemoryPreset>,
     model_state: Arc<Mutex<Option<Arc<Mutex<LlamaState>>>>>,
     dock_progress: RefCell<Option<DockProgress>>,
     active_progress: Cell<[Option<f64>; 2]>,
@@ -102,6 +112,22 @@ impl TranslatorApp {
         let tab_view = TabView::new();
         let epub_view = EpubView::new();
         let srt_view = SrtView::new();
+        let memory_preset = preferred_memory_preset();
+        let memory_label = Label::default();
+        let mut memory_select = Select::new();
+        let memory_detail = Label::default();
+        for preset in MemoryPreset::ALL {
+            memory_select.add_item(&format!("{} GB", preset.ram_gb()));
+        }
+        memory_select.set_selected_index(memory_preset_index(memory_preset) as i64);
+        memory_select.set_action(|sender| {
+            let index: i64 = unsafe { msg_send![sender, indexOfSelectedItem] };
+            if let Some(preset) = MemoryPreset::ALL.get(index.max(0) as usize).copied() {
+                App::<TranslatorApp, AppMessage>::dispatch_main(AppMessage::MemoryPresetChanged(
+                    preset,
+                ));
+            }
+        });
         let window_delegate = AppWindowDelegate {
             is_translating_epub: epub_view.is_translating_flag(),
             is_translating_srt: srt_view.is_translating_flag(),
@@ -113,6 +139,10 @@ impl TranslatorApp {
             tab_view,
             epub_view,
             srt_view,
+            memory_label,
+            memory_select,
+            memory_detail,
+            memory_preset: Cell::new(memory_preset),
             model_state: Arc::new(Mutex::new(None)),
             dock_progress: RefCell::new(None),
             active_progress: Cell::new([None, None]),
@@ -163,6 +193,58 @@ impl TranslatorApp {
             dock_progress.set_progress(sum / count as f64);
         }
     }
+
+    fn update_memory_detail(&self) {
+        let preset = self.memory_preset.get();
+        self.memory_detail.set_text(format!(
+            "{}K context, {} parallel translations",
+            preset.context_size() / 1024,
+            preset.max_seq_batch().saturating_sub(1)
+        ));
+    }
+
+    fn is_translating(&self) -> bool {
+        self.epub_view.is_translating_flag().load(Ordering::SeqCst)
+            || self.srt_view.is_translating_flag().load(Ordering::SeqCst)
+    }
+
+    fn update_memory_control_enabled(&self) {
+        let model_loaded = self.model_state.lock().is_ok_and(|state| state.is_some());
+        self.memory_select
+            .set_enabled(model_loaded && !self.is_translating());
+    }
+
+    fn load_model(&self) {
+        self.memory_select.set_enabled(false);
+        self.epub_view.clear_model_state();
+        self.srt_view.clear_model_state();
+        self.epub_view.set_loading_model();
+        self.srt_view.set_loading_model();
+
+        let previous_state = self
+            .model_state
+            .lock()
+            .ok()
+            .and_then(|mut state| state.take());
+        let model_state_ref = self.model_state.clone();
+        let preset = self.memory_preset.get();
+        std::thread::spawn(move || {
+            // Releasing a Metal context can be expensive, so keep it off the UI thread.
+            drop(previous_state);
+            match create_state(preset) {
+                Ok(state) => {
+                    let state = Arc::new(Mutex::new(state));
+                    *model_state_ref.lock().unwrap() = Some(state);
+                    App::<TranslatorApp, AppMessage>::dispatch_main(AppMessage::ModelLoaded);
+                }
+                Err(err) => {
+                    App::<TranslatorApp, AppMessage>::dispatch_main(AppMessage::ModelLoadFailed(
+                        err.to_string(),
+                    ));
+                }
+            }
+        });
+    }
 }
 
 impl TabViewDelegate for TranslatorApp {
@@ -181,35 +263,56 @@ impl AppDelegate for TranslatorApp {
         App::activate();
         *self.dock_progress.borrow_mut() = Some(DockProgress::new());
 
-        self.epub_view.set_loading_model();
-        self.srt_view.set_loading_model();
-
-        let model_state_ref = self.model_state.clone();
-        std::thread::spawn(move || match create_state() {
-            Ok(state) => {
-                let state = Arc::new(Mutex::new(state));
-                *model_state_ref.lock().unwrap() = Some(state);
-                App::<TranslatorApp, AppMessage>::dispatch_main(AppMessage::ModelLoaded);
-            }
-            Err(err) => {
-                App::<TranslatorApp, AppMessage>::dispatch_main(AppMessage::ModelLoadFailed(
-                    err.to_string(),
-                ));
-            }
-        });
+        self.memory_label.set_text("Unified memory preset");
+        self.memory_label.set_font(Font::bold_system(13.0));
+        self.memory_detail.set_text_color(Color::LabelSecondary);
+        self.memory_detail.set_font(Font::system(12.0));
+        self.update_memory_detail();
+        self.load_model();
 
         self.window.set_minimum_content_size(520., 720.);
         self.window.set_title("Gemma EPUB Translator");
         self.window.set_content_view(&self.content_view);
 
+        self.content_view.add_subview(&self.memory_label);
+        self.content_view.add_subview(&self.memory_select);
+        self.content_view.add_subview(&self.memory_detail);
         self.content_view.add_subview(&self.tab_view);
 
         self.setup_tabs();
 
         LayoutConstraint::activate(&[
+            self.memory_label
+                .top
+                .constraint_equal_to(&self.content_view.safe_layout_guide.top)
+                .offset(10.),
+            self.memory_label
+                .leading
+                .constraint_equal_to(&self.content_view.safe_layout_guide.leading)
+                .offset(20.),
+            self.memory_select
+                .leading
+                .constraint_equal_to(&self.memory_label.trailing)
+                .offset(10.),
+            self.memory_select
+                .center_y
+                .constraint_equal_to(&self.memory_label.center_y),
+            self.memory_select.width.constraint_equal_to_constant(96.),
+            self.memory_detail
+                .top
+                .constraint_equal_to(&self.memory_label.bottom)
+                .offset(3.),
+            self.memory_detail
+                .leading
+                .constraint_equal_to(&self.memory_label.leading),
+            self.memory_detail
+                .trailing
+                .constraint_less_than_or_equal_to(&self.content_view.safe_layout_guide.trailing)
+                .offset(-20.),
             self.tab_view
                 .top
-                .constraint_equal_to(&self.content_view.safe_layout_guide.top),
+                .constraint_equal_to(&self.memory_detail.bottom)
+                .offset(8.),
             self.tab_view
                 .leading
                 .constraint_equal_to(&self.content_view.safe_layout_guide.leading),
@@ -288,13 +391,17 @@ impl Dispatcher for TranslatorApp {
                     TranslationKind::Srt => self.srt_view.handle_progress(completed, total),
                 }
             }
-            AppMessage::TranslationStarted(kind) => self.set_dock_progress(kind, Some(0.0)),
+            AppMessage::TranslationStarted(kind) => {
+                self.set_dock_progress(kind, Some(0.0));
+                self.update_memory_control_enabled();
+            }
             AppMessage::TranslationComplete { kind, result } => {
                 match kind {
                     TranslationKind::Epub => self.epub_view.handle_completion(result),
                     TranslationKind::Srt => self.srt_view.handle_completion(result),
                 }
                 self.set_dock_progress(kind, None);
+                self.update_memory_control_enabled();
             }
             AppMessage::CancelTranslation(kind) => {
                 match kind {
@@ -302,19 +409,77 @@ impl Dispatcher for TranslatorApp {
                     TranslationKind::Srt => self.srt_view.handle_cancel(),
                 }
                 self.set_dock_progress(kind, None);
+                self.update_memory_control_enabled();
             }
             AppMessage::ModelLoaded => {
                 if let Some(state) = self.model_state.lock().unwrap().clone() {
                     self.epub_view.set_model_state(state.clone());
                     self.srt_view.set_model_state(state);
                 }
+                self.update_memory_control_enabled();
             }
             AppMessage::ModelLoadFailed(err) => {
                 self.epub_view.set_model_load_error(&err);
                 self.srt_view.set_model_load_error(&err);
+                self.memory_select.set_enabled(true);
+            }
+            AppMessage::MemoryPresetChanged(preset) => {
+                if self.is_translating() {
+                    self.memory_select
+                        .set_selected_index(memory_preset_index(self.memory_preset.get()) as i64);
+                    return;
+                }
+                if preset != self.memory_preset.get() {
+                    self.memory_preset.set(preset);
+                    save_memory_preset(preset);
+                    self.update_memory_detail();
+                    self.load_model();
+                }
             }
         }
     }
+}
+
+const MEMORY_PRESET_DEFAULTS_KEY: &str = "unifiedMemoryPresetGb";
+
+fn memory_preset_index(preset: MemoryPreset) -> usize {
+    MemoryPreset::ALL
+        .iter()
+        .position(|candidate| *candidate == preset)
+        .unwrap_or(0)
+}
+
+pub(crate) fn preferred_memory_preset() -> MemoryPreset {
+    let defaults = UserDefaults::standard();
+    if let Some(ram_gb) = defaults
+        .get(MEMORY_PRESET_DEFAULTS_KEY)
+        .and_then(|value| value.as_i64())
+    {
+        if let Some(preset) = MemoryPreset::ALL
+            .into_iter()
+            .find(|preset| preset.ram_gb() as i64 == ram_gb)
+        {
+            return preset;
+        }
+    }
+
+    MemoryPreset::from_ram_gb(installed_memory_gb())
+}
+
+fn save_memory_preset(preset: MemoryPreset) {
+    UserDefaults::standard().insert(
+        MEMORY_PRESET_DEFAULTS_KEY,
+        Value::Integer(preset.ram_gb() as i64),
+    );
+}
+
+fn installed_memory_gb() -> u64 {
+    let bytes: u64 = unsafe {
+        let process_info: id = msg_send![class!(NSProcessInfo), processInfo];
+        msg_send![process_info, physicalMemory]
+    };
+    const GIB: u64 = 1024 * 1024 * 1024;
+    bytes.saturating_add(GIB - 1) / GIB
 }
 
 pub fn app_menus() -> Vec<Menu> {

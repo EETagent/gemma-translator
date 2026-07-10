@@ -22,10 +22,8 @@ use thiserror::Error;
 
 // translategemma-4b-it-q8_0.gguf
 const MODEL_FILE: &str = "translategemma-12b-it.Q4_K_M.gguf";
-const CTX_SIZE: u32 = 2048 * 16;
 // n_batch is the total logical prefill batch across every sequence, not the
 // context allowance of one sequence. n_ubatch remains the physical chunk size.
-const N_BATCH: u32 = 4096;
 const MAX_OUTPUT_TOKENS: usize = 512 * 2;
 const MIN_OUTPUT_TOKENS: usize = 64;
 const OUTPUT_TOKENS_RATIO_NUM: usize = 135;
@@ -36,7 +34,6 @@ const OUTPUT_TOKENS_BUCKETS: [usize; 13] = [
 ];
 const SHORT_OUTPUT_TOKENS: usize = 16;
 const SHORT_INPUT_TOKENS: usize = 4;
-const MAX_SEQ_BATCH: usize = 8 * 2;
 const MAX_OUTPUT_CAP_EXTENSIONS: u8 = 2;
 const STOP_SEQUENCE: &str = "<end_of_turn>";
 const SRT_STOP_SEQUENCE: &str = "</translated>";
@@ -51,6 +48,71 @@ const PROMPT_SUFFIX: &str = "<end_of_turn>\n<start_of_turn>model\n";
 enum PromptTaskKind {
     Epub,
     Srt,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemoryPreset {
+    Sixteen,
+    TwentyFour,
+    #[default]
+    ThirtyTwo,
+    FortyEight,
+}
+
+impl MemoryPreset {
+    pub const ALL: [Self; 4] = [
+        Self::Sixteen,
+        Self::TwentyFour,
+        Self::ThirtyTwo,
+        Self::FortyEight,
+    ];
+
+    pub const fn from_ram_gb(ram_gb: u64) -> Self {
+        if ram_gb >= 48 {
+            Self::FortyEight
+        } else if ram_gb >= 32 {
+            Self::ThirtyTwo
+        } else if ram_gb >= 24 {
+            Self::TwentyFour
+        } else {
+            Self::Sixteen
+        }
+    }
+
+    pub const fn ram_gb(self) -> u32 {
+        match self {
+            Self::Sixteen => 16,
+            Self::TwentyFour => 24,
+            Self::ThirtyTwo => 32,
+            Self::FortyEight => 48,
+        }
+    }
+
+    pub const fn context_size(self) -> u32 {
+        match self {
+            Self::Sixteen => 2048 * 4,
+            Self::TwentyFour => 2048 * 8,
+            Self::ThirtyTwo => 2048 * 16,
+            Self::FortyEight => 2048 * 32,
+        }
+    }
+
+    pub const fn max_seq_batch(self) -> usize {
+        match self {
+            Self::Sixteen => 4,
+            Self::TwentyFour => 8,
+            Self::ThirtyTwo => 16,
+            Self::FortyEight => 32,
+        }
+    }
+
+    const fn n_batch(self) -> u32 {
+        match self {
+            Self::Sixteen => 2048,
+            Self::TwentyFour | Self::ThirtyTwo => 4096,
+            Self::FortyEight => 8192,
+        }
+    }
 }
 
 pub struct LlamaState {
@@ -109,8 +171,8 @@ pub enum TranslateError {
     MissingModelOutput,
 }
 
-pub fn create_state() -> Result<LlamaState, TranslateError> {
-    init_state()
+pub fn create_state(memory_preset: MemoryPreset) -> Result<LlamaState, TranslateError> {
+    init_state(memory_preset)
 }
 
 pub fn translate_text_with_state(
@@ -271,7 +333,7 @@ fn translate_texts_with_prefix_and_cancel(
         return Err(TranslateError::Cancelled);
     }
 
-    let per_seq_capacity = (CTX_SIZE as usize) / state.max_seq_batch.max(1);
+    let per_seq_capacity = (state.ctx.n_ctx() as usize) / state.max_seq_batch.max(1);
     let limits = BatchLimits {
         max_prompt_tokens: per_seq_capacity.saturating_sub(MAX_OUTPUT_TOKENS),
     };
@@ -617,7 +679,7 @@ where
     }
 }
 
-fn init_state() -> Result<LlamaState, TranslateError> {
+fn init_state(memory_preset: MemoryPreset) -> Result<LlamaState, TranslateError> {
     let backend = LlamaBackend::init()?;
     // Be explicit about full offload instead of depending on a llama.cpp
     // version-specific default. CPU fallback still works when no GPU exists.
@@ -626,10 +688,10 @@ fn init_state() -> Result<LlamaState, TranslateError> {
     let model = Box::new(model);
 
     let ctx_params = LlamaContextParams::default()
-        .with_n_ctx(NonZeroU32::new(CTX_SIZE))
-        .with_n_batch(N_BATCH)
+        .with_n_ctx(NonZeroU32::new(memory_preset.context_size()))
+        .with_n_batch(memory_preset.n_batch())
         .with_n_ubatch(512)
-        .with_n_seq_max(MAX_SEQ_BATCH as u32)
+        .with_n_seq_max(memory_preset.max_seq_batch() as u32)
         .with_flash_attention_policy(1);
 
     // TODO: The model is stored in the same struct as the context, so the model will outlive the context. We use unsafe to extend the lifetime.
@@ -643,7 +705,7 @@ fn init_state() -> Result<LlamaState, TranslateError> {
         backend,
         model,
         ctx,
-        max_seq_batch: MAX_SEQ_BATCH,
+        max_seq_batch: memory_preset.max_seq_batch(),
         stop_tokens,
         srt_stop_tokens,
         cached_prefix: None,
@@ -1143,6 +1205,26 @@ mod tests {
     }
 
     #[test]
+    fn memory_presets_keep_two_thousand_tokens_per_sequence() {
+        for preset in MemoryPreset::ALL {
+            assert_eq!(
+                preset.context_size() as usize / preset.max_seq_batch(),
+                2048
+            );
+        }
+    }
+
+    #[test]
+    fn memory_preset_selection_never_exceeds_installed_ram() {
+        assert_eq!(MemoryPreset::from_ram_gb(16), MemoryPreset::Sixteen);
+        assert_eq!(MemoryPreset::from_ram_gb(23), MemoryPreset::Sixteen);
+        assert_eq!(MemoryPreset::from_ram_gb(24), MemoryPreset::TwentyFour);
+        assert_eq!(MemoryPreset::from_ram_gb(32), MemoryPreset::ThirtyTwo);
+        assert_eq!(MemoryPreset::from_ram_gb(48), MemoryPreset::FortyEight);
+        assert_eq!(MemoryPreset::from_ram_gb(64), MemoryPreset::FortyEight);
+    }
+
+    #[test]
     fn epub_prompt_prefix_matches_previous_template_exactly() {
         let expected = "<bos><start_of_turn>user\nYou are a professional English (en-US) to Czech (cs) translator. Your goal is to accurately convey the meaning and nuances of the original English text while adhering to Czech grammar, vocabulary, and cultural sensitivities.\nProduce only the Czech translation, without any additional explanations or commentary. Please translate the following English text into Czech:\n\n\n";
         let actual = build_epub_prompt_prefix("en-US", "cs").expect("epub prompt must build");
@@ -1165,7 +1247,7 @@ mod tests {
     #[ignore = "requires the local multi-gigabyte GGUF model"]
     fn local_model_continuous_batch_smoke_test() {
         let state = Arc::new(Mutex::new(
-            create_state().expect("local model should initialize"),
+            create_state(MemoryPreset::default()).expect("local model should initialize"),
         ));
         let texts = (1..=17)
             .map(|index| format!("This is test sentence number {index}."))

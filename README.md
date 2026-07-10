@@ -27,22 +27,18 @@
 - [translategemma-4b-it-GGUF](https://huggingface.co/mradermacher/translategemma-4b-it-GGUF)
 
 
-## Configure ⚙️
+## Unified memory presets
 
-1. Update the configuration constants in the source (`src/translate.rs`) to match your model and settings:
+The app selects a preset from the Mac's installed unified memory on first launch.
+It can be changed from the control above the EPUB and SRT tabs; the choice is
+saved and the model reloads automatically.
 
-```rust
-// translategemma-4b-it-q8_0.gguf
-const MODEL_FILE: &str = "translategemma-12b-it.Q4_K_M.gguf";
-const CTX_SIZE: u32 = 2048 * 16;
-const N_BATCH: u32 = 4096;
-const MAX_OUTPUT_TOKENS: usize = 512 * 2;
-const SHORT_OUTPUT_TOKENS: usize = 16;
-const SHORT_INPUT_TOKENS: usize = 4;
-const MAX_SEQ_BATCH: usize = 8 * 2;
-```
-
-This takes about 19GB of RAM
+| Preset | Context | Parallel translations |
+| --- | ---: | ---: |
+| 16 GB | 8K | 3 |
+| 24 GB | 16K | 7 |
+| 32 GB | 32K | 15 |
+| 48 GB | 64K | 31 |
 
 ## Recovery and performance
 

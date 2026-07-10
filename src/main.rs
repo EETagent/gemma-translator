@@ -26,7 +26,7 @@ fn run_cli_test(args: &[String]) {
     println!("=== Gemma Translator CLI Test ===\n");
 
     println!("Loading model...");
-    let state = match translate::create_state() {
+    let state = match translate::create_state(ui::app::preferred_memory_preset()) {
         Ok(state) => Arc::new(Mutex::new(state)),
         Err(err) => {
             eprintln!("Failed to initialize translator: {err}");
