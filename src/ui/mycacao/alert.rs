@@ -17,7 +17,6 @@ pub struct Alert(Id<Object, Owned>);
 
 impl Alert {
     /// Creates a basic `NSAlert`, storing a pointer to it in the Objective C runtime.
-    /// You can show this alert by calling `show()`.
     pub fn new(title: &str, message: &str) -> Self {
         let title = NSString::new(title);
         let message = NSString::new(message);
@@ -28,13 +27,6 @@ impl Alert {
             let _: () = msg_send![&mut alert, setInformativeText: &*message];
             alert
         })
-    }
-
-    /// Shows this alert as a modal.
-    pub fn show(&self) {
-        unsafe {
-            let _: () = msg_send![&*self.0, runModal];
-        }
     }
 
     pub fn show_with_cancel(&self, confirm_label: &str, cancel_label: &str) -> AlertResult {

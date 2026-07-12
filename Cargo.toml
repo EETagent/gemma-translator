@@ -5,7 +5,9 @@ edition = "2021"
 
 [dependencies]
 cacao = {  git = "https://github.com/orionlize/cacao", branch = "trunk", features = ["appkit", "autolayout"] } # Verze s dobrou podporou AppKit
+clap = { version = "^4", features = ["derive"] }
 epub = "^2.1"
+keyring = "^4"
 llama-cpp-2 = { version = "0.1.151", features = ["metal"] }
 image = "^0.25"
 lol_html = "^1.2"
@@ -14,14 +16,17 @@ thiserror = "^2"
 serde = { version = "^1", features = ["derive"] }
 serde_json = "^1"
 sha2 = "^0.10"
+reqwest = { version = "^0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+futures-util = "^0.3"
+tokio = { version = "^1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [package.metadata.bundle]
-name = "Gemma EPUB Translator"
+name = "Gemma Translator"
 identifier = "com.github.EETagent.gemma-translator"
 version = "0.1.0"
 copyright = "2026, EETagent"
 category = "public.app-category.productivity"
-short_description = "Translate EPUB files using Gemma"
+short_description = "Translate EPUB and SRT files locally or through an API"
 resources = ["models/translategemma-12b-it.Q4_K_M.gguf"]
 entitlements = "entitlements.plist"
 osx_info_plist_exts = ["DocumentTypes.plistappend"]

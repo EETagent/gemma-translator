@@ -1,7 +1,5 @@
 use crate::processors::epub_rebuild::{output_path_with_locale, rebuild_epub_with, RebuildError};
-use crate::translate::{
-    checkpoint_signature, translate_texts_with_cancel_and_callback, LlamaState, TranslateError,
-};
+use crate::translate::{TranslateError, TranslationInput, TranslationTask, Translator};
 use lol_html::html_content::{ContentType, TextType};
 use lol_html::{element, errors::RewritingError, text, HtmlRewriter, Settings};
 use serde::{Deserialize, Serialize};
@@ -11,7 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use zip::ZipArchive;
@@ -335,7 +333,7 @@ pub fn extract_text_segments<P: AsRef<Path>>(path: P) -> Result<ExtractionResult
 
 #[allow(dead_code)]
 pub fn translate_epub_with_cancel<P, F>(
-    state: &Arc<Mutex<LlamaState>>,
+    translator: &dyn Translator,
     input_path: P,
     source_locale: &str,
     target_locale: &str,
@@ -349,7 +347,7 @@ where
     let input_path = input_path.as_ref();
     let extraction = extract_text_segments(input_path)?;
     translate_epub_with_extraction_and_cancel(
-        state,
+        translator,
         input_path,
         extraction,
         source_locale,
@@ -360,7 +358,7 @@ where
 }
 
 pub fn translate_epub_with_extraction_and_cancel<P, F>(
-    state: &Arc<Mutex<LlamaState>>,
+    translator: &dyn Translator,
     input_path: P,
     extraction: ExtractionResult,
     source_locale: &str,
@@ -386,7 +384,7 @@ where
         input_sha256: sha256_file(input_path)?,
         source_locale: source_locale.to_string(),
         target_locale: target_locale.to_string(),
-        translator_signature: checkpoint_signature(),
+        translator_signature: translator.checkpoint_signature(),
         segment_count: total,
     };
     let checkpoint_path = checkpoint_path(&output_path);
@@ -451,39 +449,40 @@ where
 
         let end = usize::min(start + batch_size, pending_groups.len());
         let groups = &pending_groups[start..end];
-        let texts: Vec<String> = groups
+        let inputs: Vec<TranslationInput> = groups
             .iter()
-            .map(|group| extraction.segments[group[0]].text.clone())
+            .map(|group| TranslationInput::text(extraction.segments[group[0]].text.clone()))
             .collect();
         let mut checkpoint_error = None;
 
-        let translation_result = translate_texts_with_cancel_and_callback(
-            state,
-            &texts,
+        let mut on_completed = |offset: usize, translated: &str| {
+            let Some(group) = groups.get(offset) else {
+                checkpoint_error = Some(ProcessError::InvalidCheckpoint(
+                    "inference returned an invalid completion index".to_string(),
+                ));
+                return false;
+            };
+
+            for &index in group {
+                if let Err(err) =
+                    checkpoint.append_segment(index, &extraction.segments[index], translated)
+                {
+                    checkpoint_error = Some(err);
+                    return false;
+                }
+                translated_segments[index] = Some(translated.to_string());
+                completed += 1;
+                on_progress(completed, total);
+            }
+            true
+        };
+        let translation_result = translator.translate(
+            TranslationTask::Epub,
+            &inputs,
             source_locale,
             target_locale,
             cancel_flag.as_ref(),
-            |offset, translated| {
-                let Some(group) = groups.get(offset) else {
-                    checkpoint_error = Some(ProcessError::InvalidCheckpoint(
-                        "inference returned an invalid completion index".to_string(),
-                    ));
-                    return false;
-                };
-
-                for &index in group {
-                    if let Err(err) =
-                        checkpoint.append_segment(index, &extraction.segments[index], translated)
-                    {
-                        checkpoint_error = Some(err);
-                        return false;
-                    }
-                    translated_segments[index] = Some(translated.to_string());
-                    completed += 1;
-                    on_progress(completed, total);
-                }
-                true
-            },
+            &mut on_completed,
         );
 
         if let Some(err) = checkpoint_error {

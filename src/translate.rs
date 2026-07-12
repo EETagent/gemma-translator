@@ -20,6 +20,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, UNIX_EPOCH};
 use thiserror::Error;
 
+mod remote;
+
+pub use remote::{RemoteAuth, RemoteConfig, RemotePromptFormat, RemoteTranslator};
+
 // translategemma-4b-it-q8_0.gguf
 const MODEL_FILE: &str = "translategemma-12b-it.Q4_K_M.gguf";
 // n_batch is the total logical prefill batch across every sequence, not the
@@ -44,10 +48,39 @@ const EPUB_TASK_LAYER_TEMPLATE: &str = "Produce only the {TARGET_LANG} translati
 const SRT_TASK_LAYER_TEMPLATE: &str = "Translate subtitle cues from {SOURCE_LANG} ({SOURCE_CODE}) into {TARGET_LANG} ({TARGET_CODE}). Preserve meaning, subtitle style, and line breaks when possible. Use surrounding cue context when available.\nTranslate only the text inside <current>. Use <context_prev> and <context_next> only for disambiguation.\nReturn ONLY the translated current cue wrapped as:\n<translated>...your translation...</translated>\nDo not output any text outside this wrapper.\n\n";
 const PROMPT_SUFFIX: &str = "<end_of_turn>\n<start_of_turn>model\n";
 
-#[derive(Clone, Copy, Debug)]
-enum PromptTaskKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranslationTask {
     Epub,
-    Srt,
+    Subtitle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranslationInput {
+    pub text: String,
+    pub previous_context: Option<String>,
+    pub next_context: Option<String>,
+}
+
+impl TranslationInput {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            previous_context: None,
+            next_context: None,
+        }
+    }
+
+    pub fn subtitle(
+        text: impl Into<String>,
+        previous_context: Option<String>,
+        next_context: Option<String>,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            previous_context,
+            next_context,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -135,6 +168,26 @@ pub struct LlamaState {
 // declared Sync, so unguarded shared access remains impossible.
 unsafe impl Send for LlamaState {}
 
+pub trait Translator: Send + Sync {
+    fn translate(
+        &self,
+        task: TranslationTask,
+        inputs: &[TranslationInput],
+        source_locale: &str,
+        target_locale: &str,
+        cancel_flag: Option<&Arc<AtomicBool>>,
+        on_completed: &mut dyn FnMut(usize, &str) -> bool,
+    ) -> Result<Vec<String>, TranslateError>;
+
+    fn checkpoint_signature(&self) -> String;
+}
+
+pub type SharedTranslator = Arc<dyn Translator>;
+
+pub struct LocalTranslator {
+    state: Arc<Mutex<LlamaState>>,
+}
+
 type TranslateResult<T> = Result<T, TranslateError>;
 
 #[derive(Debug, Error)]
@@ -169,56 +222,89 @@ pub enum TranslateError {
     OutputTokenLimit { text_index: usize },
     #[error("model did not produce every requested translation")]
     MissingModelOutput,
+    #[error("invalid remote translator configuration: {0}")]
+    InvalidRemoteConfig(String),
+    #[error("remote translation request failed: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("remote translation request failed with HTTP {status}: {body}")]
+    HttpStatus { status: u16, body: String },
+    #[error("invalid remote translation response: {0}")]
+    InvalidRemoteResponse(String),
+    #[error("remote translation task failed: {0}")]
+    RemoteTask(String),
+    #[error("remote translation request exceeded its retry deadline")]
+    RemoteTimeout,
+    #[error("remote translation response exceeded {limit} bytes")]
+    ResponseTooLarge { limit: usize },
+}
+
+impl LocalTranslator {
+    pub fn new(memory_preset: MemoryPreset) -> Result<Self, TranslateError> {
+        Ok(Self {
+            state: Arc::new(Mutex::new(create_state(memory_preset)?)),
+        })
+    }
+}
+
+impl Translator for LocalTranslator {
+    fn translate(
+        &self,
+        task: TranslationTask,
+        inputs: &[TranslationInput],
+        source_locale: &str,
+        target_locale: &str,
+        cancel_flag: Option<&Arc<AtomicBool>>,
+        on_completed: &mut dyn FnMut(usize, &str) -> bool,
+    ) -> Result<Vec<String>, TranslateError> {
+        let texts = match task {
+            TranslationTask::Epub => inputs
+                .iter()
+                .map(|input| input.text.clone())
+                .collect::<Vec<_>>(),
+            TranslationTask::Subtitle => inputs
+                .iter()
+                .map(build_local_subtitle_payload)
+                .collect::<Vec<_>>(),
+        };
+        let prompt_prefix = match task {
+            TranslationTask::Epub => build_epub_prompt_prefix(source_locale, target_locale)?,
+            TranslationTask::Subtitle => build_srt_prompt_prefix(source_locale, target_locale)?,
+        };
+
+        translate_texts_with_prefix_and_cancel(
+            &self.state,
+            &texts,
+            &prompt_prefix,
+            cancel_flag,
+            task == TranslationTask::Subtitle,
+            on_completed,
+        )
+    }
+
+    fn checkpoint_signature(&self) -> String {
+        local_checkpoint_signature()
+    }
+}
+
+fn build_local_subtitle_payload(input: &TranslationInput) -> String {
+    if input.text.trim().is_empty() {
+        return input.text.clone();
+    }
+
+    if input.previous_context.is_some() || input.next_context.is_some() {
+        let previous = input.previous_context.as_deref().unwrap_or("");
+        let next = input.next_context.as_deref().unwrap_or("");
+        format!(
+            "<context_prev>\n{previous}\n</context_prev>\n<context_next>\n{next}\n</context_next>\n<current>\n{}\n</current>",
+            input.text
+        )
+    } else {
+        format!("<current>\n{}\n</current>", input.text)
+    }
 }
 
 pub fn create_state(memory_preset: MemoryPreset) -> Result<LlamaState, TranslateError> {
     init_state(memory_preset)
-}
-
-pub fn translate_text_with_state(
-    state: &Arc<Mutex<LlamaState>>,
-    text: &str,
-    source_locale: &str,
-    target_locale: &str,
-) -> Result<String, TranslateError> {
-    if text.trim().is_empty() {
-        return Ok(text.to_string());
-    }
-
-    let results =
-        translate_texts_with_state(state, &[text.to_string()], source_locale, target_locale)?;
-    results
-        .into_iter()
-        .next()
-        .ok_or(TranslateError::MissingModelOutput)
-}
-
-pub fn translate_texts_with_state(
-    state: &Arc<Mutex<LlamaState>>,
-    texts: &[String],
-    source_locale: &str,
-    target_locale: &str,
-) -> Result<Vec<String>, TranslateError> {
-    translate_texts_with_cancel(state, texts, source_locale, target_locale, None)
-}
-
-pub fn translate_texts_with_srt_prompt_with_cancel(
-    state: &Arc<Mutex<LlamaState>>,
-    texts: &[String],
-    source_locale: &str,
-    target_locale: &str,
-    cancel_flag: Option<&Arc<AtomicBool>>,
-) -> Result<Vec<String>, TranslateError> {
-    let prompt_prefix = build_srt_prompt_prefix(source_locale, target_locale)?;
-    let mut on_completed = |_: usize, _: &str| true;
-    translate_texts_with_prefix_and_cancel(
-        state,
-        texts,
-        &prompt_prefix,
-        cancel_flag,
-        true,
-        &mut on_completed,
-    )
 }
 
 pub struct BatchLimits {
@@ -266,49 +352,6 @@ struct ActiveSequence {
     output_cap: usize,
     hard_output_cap: usize,
     cap_extensions: u8,
-}
-
-pub fn translate_texts_with_cancel(
-    state: &Arc<Mutex<LlamaState>>,
-    texts: &[String],
-    source_locale: &str,
-    target_locale: &str,
-    cancel_flag: Option<&Arc<AtomicBool>>,
-) -> Result<Vec<String>, TranslateError> {
-    translate_texts_with_cancel_and_callback(
-        state,
-        texts,
-        source_locale,
-        target_locale,
-        cancel_flag,
-        |_, _| true,
-    )
-}
-
-/// Translate EPUB texts and emit each completed input as soon as all of its
-/// chunks have finished. Returning `false` from the callback stops inference.
-/// This is used by the EPUB processor to durably checkpoint work without
-/// waiting for the slowest sequence in a GPU batch.
-pub fn translate_texts_with_cancel_and_callback<F>(
-    state: &Arc<Mutex<LlamaState>>,
-    texts: &[String],
-    source_locale: &str,
-    target_locale: &str,
-    cancel_flag: Option<&Arc<AtomicBool>>,
-    mut on_completed: F,
-) -> Result<Vec<String>, TranslateError>
-where
-    F: FnMut(usize, &str) -> bool,
-{
-    let prompt_prefix = build_epub_prompt_prefix(source_locale, target_locale)?;
-    translate_texts_with_prefix_and_cancel(
-        state,
-        texts,
-        &prompt_prefix,
-        cancel_flag,
-        false,
-        &mut on_completed,
-    )
 }
 
 fn translate_texts_with_prefix_and_cancel(
@@ -765,20 +808,20 @@ pub(crate) fn build_epub_prompt_prefix(
     source_locale: &str,
     target_locale: &str,
 ) -> Result<String, TranslateError> {
-    build_prompt_prefix(source_locale, target_locale, PromptTaskKind::Epub)
+    build_prompt_prefix(source_locale, target_locale, TranslationTask::Epub)
 }
 
 pub(crate) fn build_srt_prompt_prefix(
     source_locale: &str,
     target_locale: &str,
 ) -> Result<String, TranslateError> {
-    build_prompt_prefix(source_locale, target_locale, PromptTaskKind::Srt)
+    build_prompt_prefix(source_locale, target_locale, TranslationTask::Subtitle)
 }
 
 fn build_prompt_prefix(
     source_locale: &str,
     target_locale: &str,
-    task_kind: PromptTaskKind,
+    task_kind: TranslationTask,
 ) -> Result<String, TranslateError> {
     let role_layer = build_translator_role_layer(source_locale, target_locale)?;
     let task_layer = build_task_layer(source_locale, target_locale, task_kind)?;
@@ -803,13 +846,13 @@ fn build_translator_role_layer(
 fn build_task_layer(
     source_locale: &str,
     target_locale: &str,
-    task_kind: PromptTaskKind,
+    task_kind: TranslationTask,
 ) -> Result<String, TranslateError> {
     let (source_lang, source_code) = locale_to_lang(source_locale)?;
     let (target_lang, target_code) = locale_to_lang(target_locale)?;
     let template = match task_kind {
-        PromptTaskKind::Epub => EPUB_TASK_LAYER_TEMPLATE,
-        PromptTaskKind::Srt => SRT_TASK_LAYER_TEMPLATE,
+        TranslationTask::Epub => EPUB_TASK_LAYER_TEMPLATE,
+        TranslationTask::Subtitle => SRT_TASK_LAYER_TEMPLATE,
     };
     Ok(fill_language_placeholders(
         template,
@@ -856,7 +899,7 @@ fn model_path() -> PathBuf {
     Path::new("models").join(model_name)
 }
 
-pub(crate) fn checkpoint_signature() -> String {
+fn local_checkpoint_signature() -> String {
     const PIPELINE_VERSION: u32 = 2;
     let path = model_path();
     let metadata = std::fs::metadata(&path).ok();
@@ -1244,17 +1287,38 @@ mod tests {
     }
 
     #[test]
+    fn local_subtitle_payload_keeps_context_outside_current_cue() {
+        let input = TranslationInput::subtitle(
+            "Current",
+            Some("Before".to_string()),
+            Some("After".to_string()),
+        );
+        let payload = build_local_subtitle_payload(&input);
+        assert!(payload.contains("<context_prev>\nBefore\n</context_prev>"));
+        assert!(payload.contains("<context_next>\nAfter\n</context_next>"));
+        assert!(payload.ends_with("<current>\nCurrent\n</current>"));
+    }
+
+    #[test]
     #[ignore = "requires the local multi-gigabyte GGUF model"]
     fn local_model_continuous_batch_smoke_test() {
-        let state = Arc::new(Mutex::new(
-            create_state(MemoryPreset::default()).expect("local model should initialize"),
-        ));
-        let texts = (1..=17)
-            .map(|index| format!("This is test sentence number {index}."))
+        let translator =
+            LocalTranslator::new(MemoryPreset::default()).expect("local model should initialize");
+        let inputs = (1..=17)
+            .map(|index| TranslationInput::text(format!("This is test sentence number {index}.")))
             .collect::<Vec<_>>();
-        let outputs = translate_texts_with_state(&state, &texts, "en-US", "cs")
+        let mut on_completed = |_: usize, _: &str| true;
+        let outputs = translator
+            .translate(
+                TranslationTask::Epub,
+                &inputs,
+                "en-US",
+                "cs",
+                None,
+                &mut on_completed,
+            )
             .expect("continuous batch should translate");
-        assert_eq!(outputs.len(), texts.len());
+        assert_eq!(outputs.len(), inputs.len());
         assert!(outputs.iter().all(|output| !output.trim().is_empty()));
     }
 }

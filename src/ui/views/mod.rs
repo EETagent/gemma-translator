@@ -1,2 +1,1 @@
-pub mod epub_view;
-pub mod srt_view;
+pub mod translation_view;

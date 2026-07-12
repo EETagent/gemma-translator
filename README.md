@@ -22,16 +22,74 @@
    cd gemma-translator
    ```
 
-2. Download a model compatible with `llama.cpp` and place it in the `models/` directory (and update the path in the code if necessary):
+2. For local inference, download a model compatible with `llama.cpp` and place it in the `models/` directory (and update the path in the code if necessary):
 - [translategemma-12b-it-GGUF](https://huggingface.co/mradermacher/translategemma-12b-it-GGUF)
 - [translategemma-4b-it-GGUF](https://huggingface.co/mradermacher/translategemma-4b-it-GGUF)
+
+The remote API backend does not require a local model.
+
+The main window accepts both EPUB and SRT files through the same Open button or
+drag-and-drop area. Multiple files of either type can be mixed in one FIFO
+translation queue.
+
+## Translation backends
+
+Open **Settings...** from the application menu (`Command-,`) to choose a
+backend and configure it:
+
+- **Local** runs the bundled GGUF model through `llama.cpp` and Metal.
+- **OpenAI-compatible** works with standard chat-completion providers and uses
+  translation instructions appropriate for EPUB or subtitles.
+- **TranslateGemma (vLLM)** sends the TranslateGemma delimiter input format to an
+  OpenAI-compatible `/v1/chat/completions` endpoint.
+- **TranslateGemma (SGLang)** sends the native structured TranslateGemma
+  content format.
+
+If you do not have a backend yet, this app talks to the deployment layout in
+[translategemma-modal](https://github.com/EETagent/translategemma-modal). It ships
+both vLLM and SGLang endpoints on the same project, with the same `/v1/chat/completions`
+pattern used by this client.
+
+Remote settings accept either a base URL, a URL ending in `/v1`, or the full
+`/v1/chat/completions` URL. Set the served model name and the backend's context
+window (2K through 128K tokens) in Settings. The context value controls
+conservative long-text chunking; it must match the limit configured by the API
+provider. Requests use deterministic decoding, four globally concurrent
+requests, bounded responses, and deadline-limited retries for transient startup
+failures.
+
+Modal deployments may need several minutes to wake from zero containers. The
+default startup retry deadline is 20 minutes. While waiting for the first
+completed unit, the main window shows an animated indeterminate progress
+indicator; it switches to percentage progress after the first result arrives.
+
+Choose `No auth`, `Modal`, or `Bearer` in Settings, add the values, and click
+**Apply**. The backend configuration and credentials are then saved in the
+macOS Keychain via `keyring`.
+
+If you leave the credential fields empty, the app falls back to environment
+variables when they exist (`MODAL_PROXY_TOKEN_ID`, `MODAL_PROXY_TOKEN_SECRET`,
+`OPENAI_API_KEY`), so you can keep secrets out of the UI and run from scripts.
+
+```bash
+export MODAL_PROXY_TOKEN_ID='wk-...'
+export MODAL_PROXY_TOKEN_SECRET='ws-...'
+```
+
+For bearer authentication, use `OPENAI_API_KEY`. Modal credentials are only sent
+to HTTPS hosts ending in `.modal.direct` or `.modal.run`, and HTTP redirects are
+disabled to prevent credentials from being forwarded.
+
+The standard OpenAI-compatible backend receives surrounding subtitle context
+for ambiguous cues. Native TranslateGemma API templates do not provide a
+separate instruction channel, so those formats receive only the current cue.
 
 
 ## Unified memory presets
 
-The app selects a preset from the Mac's installed unified memory on first launch.
-It can be changed from the control above the EPUB and SRT tabs; the choice is
-saved and the model reloads automatically.
+The app selects a preset from the Mac's installed unified memory on first
+launch. It can be changed in Settings; the choice is saved and the model reloads
+automatically when Local is active.
 
 | Preset | Context | Parallel translations |
 | --- | ---: | ---: |
@@ -42,11 +100,12 @@ saved and the model reloads automatically.
 
 ## Recovery and performance
 
-EPUB translation progress is written after every completed block to a hidden
-`.<output>.translation.partial.jsonl` file beside the output EPUB. Opening the
-same source file with the same language pair resumes automatically. The
-checkpoint is removed only after the rebuilt EPUB has been synced and
-atomically installed.
+EPUB and SRT translation progress is written after every completed unit to a
+hidden `.<output>.translation.partial.jsonl` file beside the output. Opening the
+same source file with the same language pair and backend configuration resumes
+automatically. SRT checkpoints contain parsed and formatted translated cue
+lines. Checkpoints are removed only after the completed output has been synced
+and atomically installed.
 
 Inference uses continuous multi-sequence batching on Metal. Set
 `GEMMA_TRANSLATOR_PERF=1` when launching from a terminal to print aggregate
